@@ -16,6 +16,12 @@ import freechips.rocketchip.trace._
 // Enabled only by the single-bank ALU/MAC research configs.
 case object EnableVofsSnapshotInterlock extends org.chipsalliance.cde.config.Field[Boolean](false)
 case object VofsInterlockExtra extends org.chipsalliance.cde.config.Field[Int](0)   // [A2 T3.1-I] ported from t31v
+// [2026-11-17 interlock 2/3 on P1-C and W2, ported from t31v and extended] 0: unchanged (a vector op waits in ID while a
+// VOFS CSR is in EX, MEM or WB). 1: it waits only while the csrw to a VOFS data CSR is in EX or MEM (released at WB; EX then
+// reads the committed value). 2: it waits only while that csrw is in EX; the WB-stage value is bypassed into v.ex.vofs.
+// 3: it does not wait for that csrw at all; the MEM-stage value (csrw rs1/imm, = the later WB write data) is bypassed, then WB.
+// VOFS MODE / VOFSCTL writes and csrs/csrc keep the full interlock at every level.
+case object VofsFastLevel extends org.chipsalliance.cde.config.Field[Int](0)
 
 case class RocketCoreParams(
   xLen: Int = 64,
@@ -938,10 +944,16 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
     val vm_mac = ex_reg_inst(6,0) === "b1010111".U && (vm_opm || vm_smul)
     // OPFVV/OPFVF go to the FP sequencer; mode bit2 gives them their own VOFS
     val vm_fp = ex_reg_inst(6,0) === "b1010111".U && (vm_f3 === 1.U || vm_f3 === 5.U)
-    val arithmetic_vofs = Mux(csr.io.vofs_mode_out(2) && vm_fp, csr.io.vofs_f_out,
-      Mux(csr.io.vofs_mode_out(1) && vm_mac, csr.io.vofs_m_out, csr.io.vofs_out))
-    v.ex.vofs := Mux(vsplit_on && vsplit_ld, csr.io.vofs_l_out,
-      Mux(vsplit_on && vsplit_st, csr.io.vofs_s_out, arithmetic_vofs))
+    val wb_vofs_byp = wb_reg_valid && wb_ctrl.csr === CSR.W
+    val mem_vofs_byp = mem_reg_valid && mem_ctrl.csr === CSR.W
+    def byp(r: UInt, a: Int): UInt = {
+      val w = if (p(VofsFastLevel) >= 2) Mux(wb_vofs_byp && wb_reg_inst(31,20) === a.U, wb_reg_wdata, r) else r
+      if (p(VofsFastLevel) >= 3) Mux(mem_vofs_byp && mem_reg_inst(31,20) === a.U, mem_reg_wdata, w) else w   // younger write first
+    }
+    val arithmetic_vofs = Mux(csr.io.vofs_mode_out(2) && vm_fp, byp(csr.io.vofs_f_out, CSR.custom_vofs_f),
+      Mux(csr.io.vofs_mode_out(1) && vm_mac, byp(csr.io.vofs_m_out, CSR.custom_vofs_m), byp(csr.io.vofs_out, CSR.custom_vofs)))
+    v.ex.vofs := Mux(vsplit_on && vsplit_ld, byp(csr.io.vofs_l_out, CSR.custom_vofs_l),
+      Mux(vsplit_on && vsplit_st, byp(csr.io.vofs_s_out, CSR.custom_vofs_s), arithmetic_vofs))
     when (v.wb.retire || v.wb.xcpt || wb_ctrl.vec) {
       csr.io.pc := v.wb.pc
       csr.io.retire := v.wb.retire
@@ -1103,10 +1115,17 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
   def isVofsCsr(inst: UInt): Bool = inst(31,20).isOneOf(
     CSR.custom_vofs.U, CSR.custom_vofs_m.U, CSR.custom_vofs_f.U, CSR.custom_vofs_l.U,
     CSR.custom_vofs_s.U, CSR.custom_vofs_mode.U, CSR.custom_vofsctl.U)
+  def isVofsData(inst: UInt): Bool = inst(31,20).isOneOf(
+    CSR.custom_vofs.U, CSR.custom_vofs_m.U, CSR.custom_vofs_f.U, CSR.custom_vofs_l.U, CSR.custom_vofs_s.U)
+  // a csrw to a VOFS data CSR stops holding vector ops in ID: from MEM at fast level 2, from WB at levels 1 and 2
+  def fastW(inst: UInt, cmd: UInt): Bool = isVofsData(inst) && cmd === CSR.W
+  def slowMem(inst: UInt, cmd: UInt): Bool = if (p(VofsFastLevel) >= 2) !fastW(inst, cmd) else true.B
+  def slowWb(inst: UInt, cmd: UInt): Bool = if (p(VofsFastLevel) >= 1) !fastW(inst, cmd) else true.B
+  def slowEx(inst: UInt, cmd: UInt): Bool = if (p(VofsFastLevel) >= 3) !fastW(inst, cmd) else true.B
   val pending_vofs_csr =
-    (ex_reg_valid && ex_ctrl.csr =/= CSR.N && isVofsCsr(ex_reg_inst)) ||
-    (mem_reg_valid && mem_ctrl.csr =/= CSR.N && isVofsCsr(mem_reg_inst)) ||
-    (wb_reg_valid && wb_ctrl.csr =/= CSR.N && isVofsCsr(wb_reg_inst))
+    (ex_reg_valid && ex_ctrl.csr =/= CSR.N && isVofsCsr(ex_reg_inst) && slowEx(ex_reg_inst, ex_ctrl.csr)) ||
+    (mem_reg_valid && mem_ctrl.csr =/= CSR.N && isVofsCsr(mem_reg_inst) && slowMem(mem_reg_inst, mem_ctrl.csr)) ||
+    (wb_reg_valid && wb_ctrl.csr =/= CSR.N && isVofsCsr(wb_reg_inst) && slowWb(wb_reg_inst, wb_ctrl.csr))
   // [A2 T3.1-I] keep the interlock for VofsInterlockExtra more cycles after a VOFS CSR is in WB (research knob for CSR cost)
   val vofs_extra_hold = if (p(VofsInterlockExtra) > 0) {
     val cnt = RegInit(0.U(log2Ceil(p(VofsInterlockExtra) + 1).W))
