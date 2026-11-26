@@ -13,6 +13,10 @@ import freechips.rocketchip.util.property
 import scala.collection.mutable.ArrayBuffer
 import freechips.rocketchip.trace._
 
+// Enabled only by the single-bank ALU/MAC research configs.
+case object EnableVofsSnapshotInterlock extends org.chipsalliance.cde.config.Field[Boolean](false)
+case object VofsInterlockExtra extends org.chipsalliance.cde.config.Field[Int](0)   // [A2 T3.1-I] ported from t31v
+
 case class RocketCoreParams(
   xLen: Int = 64,
   pgLevels: Int = 3, // sv39 default
@@ -769,6 +773,22 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
   val replay_wb_vec = wb_reg_valid && io.vector.map(_.wb.replay).getOrElse(false.B)
   val replay_wb = replay_wb_common || replay_wb_rocc || replay_wb_csr || replay_wb_vec
   take_pc_wb := replay_wb || wb_xcpt || csr.io.eret || wb_reg_flush_pipe
+  // [MECH-PRINTF] RK_EV begin (printf only, no logic change)
+  val dbg_cyc_rk = RegInit(0.U(32.W)); dbg_cyc_rk := dbg_cyc_rk + 1.U
+  when (replay_wb) {
+    printf("[RK_RPL] cyc=%d pc=%x vec=%d csr=%d common=%d rocc=%d\n",
+      dbg_cyc_rk, wb_reg_pc, replay_wb_vec, replay_wb_csr, replay_wb_common, replay_wb_rocc)
+  }
+  when (ex_reg_valid && replay_ex_structural) {
+    printf("[RK_EXRPL] cyc=%d pc=%x vec=%d dmem=%d\n", dbg_cyc_rk, ex_reg_pc, ex_ctrl.vec, ex_ctrl.mem)
+  }
+  when (mem_reg_valid && (vec_kill_mem || vec_kill_all)) {
+    printf("[RK_VKILL] cyc=%d pc=%x mem=%d all=%d\n", dbg_cyc_rk, mem_reg_pc, vec_kill_mem, vec_kill_all)
+  }
+  when (wb_reg_valid && wb_reg_flush_pipe) {
+    printf("[RK_FLUSH] cyc=%d pc=%x\n", dbg_cyc_rk, wb_reg_pc)
+  }
+  // [MECH-PRINTF] RK_EV end
 
   // writeback arbitration
   val dmem_resp_xpu = !io.dmem.resp.bits.tag(0).asBool
@@ -902,7 +922,26 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
   }
 
   io.vector.foreach { v =>
-    v.ex.vofs := csr.io.vofs_out
+    // [VOFS-SPLIT v33] MODE bit0 = 1: vector loads take VOFS_L, vector stores VOFS_S, everything else VOFS (0x804).
+    //   v.ex.vofs is captured with v.ex.inst (= ex_reg_inst) by the PFC; MODE = 0 -> identical to the original wire.
+    val vsplit_on  = csr.io.vofs_mode_out(0)
+    val vsplit_ld  = ex_reg_inst(6,0) === "b0000111".U
+    val vsplit_st  = ex_reg_inst(6,0) === "b0100111".U
+    // Mode bit0: LOAD/STORE CSRs; bit1: dedicated integer MUL/MAC CSR.
+    // Match IntegerMultiplyFactory: OPMVV/OPMVX plus vsmul.vv/vx (not vmvNr.vi).
+    val vm_f3 = ex_reg_inst(14,12)
+    val vm_f6 = ex_reg_inst(31,26)
+    val vm_opm = (vm_f3 === 2.U || vm_f3 === 6.U) &&
+      vm_f6.isOneOf(36.U, 37.U, 38.U, 39.U, 41.U, 43.U, 45.U, 47.U,
+        56.U, 58.U, 59.U, 60.U, 61.U, 62.U, 63.U)
+    val vm_smul = (vm_f3 === 0.U || vm_f3 === 4.U) && vm_f6 === 39.U
+    val vm_mac = ex_reg_inst(6,0) === "b1010111".U && (vm_opm || vm_smul)
+    // OPFVV/OPFVF go to the FP sequencer; mode bit2 gives them their own VOFS
+    val vm_fp = ex_reg_inst(6,0) === "b1010111".U && (vm_f3 === 1.U || vm_f3 === 5.U)
+    val arithmetic_vofs = Mux(csr.io.vofs_mode_out(2) && vm_fp, csr.io.vofs_f_out,
+      Mux(csr.io.vofs_mode_out(1) && vm_mac, csr.io.vofs_m_out, csr.io.vofs_out))
+    v.ex.vofs := Mux(vsplit_on && vsplit_ld, csr.io.vofs_l_out,
+      Mux(vsplit_on && vsplit_st, csr.io.vofs_s_out, arithmetic_vofs))
     when (v.wb.retire || v.wb.xcpt || wb_ctrl.vec) {
       csr.io.pc := v.wb.pc
       csr.io.retire := v.wb.retire
@@ -1059,7 +1098,25 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
   val rocc_blocked = Reg(Bool())
   rocc_blocked := !wb_xcpt && !io.rocc.cmd.ready && (io.rocc.cmd.valid || rocc_blocked)
 
+  // VOFS is sampled in vector EX, while CSR updates commit later.
+  // No-flush removes pipeline flushes, not this ordering dependency.
+  def isVofsCsr(inst: UInt): Bool = inst(31,20).isOneOf(
+    CSR.custom_vofs.U, CSR.custom_vofs_m.U, CSR.custom_vofs_f.U, CSR.custom_vofs_l.U,
+    CSR.custom_vofs_s.U, CSR.custom_vofs_mode.U, CSR.custom_vofsctl.U)
+  val pending_vofs_csr =
+    (ex_reg_valid && ex_ctrl.csr =/= CSR.N && isVofsCsr(ex_reg_inst)) ||
+    (mem_reg_valid && mem_ctrl.csr =/= CSR.N && isVofsCsr(mem_reg_inst)) ||
+    (wb_reg_valid && wb_ctrl.csr =/= CSR.N && isVofsCsr(wb_reg_inst))
+  // [A2 T3.1-I] keep the interlock for VofsInterlockExtra more cycles after a VOFS CSR is in WB (research knob for CSR cost)
+  val vofs_extra_hold = if (p(VofsInterlockExtra) > 0) {
+    val cnt = RegInit(0.U(log2Ceil(p(VofsInterlockExtra) + 1).W))
+    when (wb_reg_valid && wb_ctrl.csr =/= CSR.N && isVofsCsr(wb_reg_inst)) { cnt := p(VofsInterlockExtra).U }
+      .elsewhen (cnt =/= 0.U) { cnt := cnt - 1.U }
+    cnt =/= 0.U
+  } else false.B
+  val id_vofs_hazard = p(EnableVofsSnapshotInterlock).B && id_ctrl.vec && (pending_vofs_csr || vofs_extra_hold)
   val ctrl_stalld =
+    id_vofs_hazard ||
     id_ex_hazard || id_mem_hazard || id_wb_hazard || id_sboard_hazard ||
     id_vconfig_hazard ||
     csr.io.singleStep && (ex_reg_valid || mem_reg_valid || wb_reg_valid) ||
@@ -1075,6 +1132,23 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
     id_reg_pause ||
     io.traceStall
   ctrl_killd := !ibuf.io.inst(0).valid || ibuf.io.inst(0).bits.replay || take_pc_mem_wb || ctrl_stalld || csr.io.interrupt
+  // [MECH-PRINTF] RK_STALL begin (printf only, no logic change)
+  val dbg_rk_word = Cat(ctrl_stalld, id_ex_hazard, id_mem_hazard, id_wb_hazard, id_sboard_hazard, id_vconfig_hazard, ibuf.io.inst(0).valid)
+  when (dbg_rk_word =/= RegNext(dbg_rk_word, 0.U)) {
+    printf("[RK_STALL] cyc=%d stall=%d ex=%d mem=%d wb=%d sb=%d vcfg=%d ibv=%d\n", dbg_cyc_rk,
+      ctrl_stalld, id_ex_hazard, id_mem_hazard, id_wb_hazard, id_sboard_hazard, id_vconfig_hazard, ibuf.io.inst(0).valid)
+  }
+  when (wb_valid && wb_ctrl.csr =/= CSR.N && wb_reg_inst(31,20) === 0x804.U) {
+    printf("[RK_VOFS] cyc=%d pc=%x\n", dbg_cyc_rk, wb_reg_pc)
+  }
+  // [BACKEND-BUSY-FIX] RK_BB begin (printf only, no logic change)
+  val dbg_rk_bb = Cat(io.vector.map(_.backend_busy).getOrElse(false.B), io.vector.map(_.trap_check_busy).getOrElse(false.B),
+                      ibuf.io.inst(0).valid && id_ctrl.fence && id_do_fence)
+  when (dbg_rk_bb =/= RegNext(dbg_rk_bb, 0.U)) {
+    printf("[RK_BB] cyc=%d bb=%d tcb=%d fence_stall=%d\n", dbg_cyc_rk, dbg_rk_bb(2), dbg_rk_bb(1), dbg_rk_bb(0))
+  }
+  // [BACKEND-BUSY-FIX] RK_BB end
+  // [MECH-PRINTF] RK_STALL end
 
   io.imem.req.valid := take_pc
   io.imem.req.bits.speculative := !take_pc_wb
